@@ -306,7 +306,7 @@ const SITE = {
   tagline: "Cybersecurity student who loves Linux, networking and cryptography. I build Python security tools and write up what I learn.",
   about: {
     bio: ["I'm a cybersecurity student passionate about Linux, networking and cryptography, and I hold the Google Cybersecurity Certificate.",
-          "I learn by building: a Python SIEM log monitor, a multi-client chat server, and step-by-step writeups from wargames."],
+          "I learn by building: a Linux container built from scratch, a multi-client chat server, and step-by-step writeups from wargames."],
     skills: [
       {name: "Languages", items: ["Python", "C", "C++", "Bash", "SQL", "SQLite"]},
       {name: "Systems", items: ["Linux", "Ubuntu", "Kali Linux", "Git", "GitHub Actions"]},
@@ -315,83 +315,81 @@ const SITE = {
     ]
   },
   projects: [
-    {title: "mini-siem", url: "https://github.com/i7griffin/mini-siem", status: "active",
-     text: "SIEM-style SSH log monitor in Python. It follows the system journal live, flags brute-force logins and logins that follow them, and shows alerts in a Flask dashboard.",
-     tags: ["Python", "Flask", "SIEM", "Log analysis"],
+    {title: "Isolation Container", url: "https://github.com/i7griffin/Isolation-container", status: "active",
+     text: "A minimal Linux container built from scratch in C, using namespaces and pivot_root with a BusyBox root filesystem.",
+     tags: ["C", "Linux", "Namespaces", "Containers"],
      notes: [
-       {h: "What it does", t: "Monitors SSH login activity in real time on Linux. It follows the system journal, picks out failed and accepted password logins, and raises an alert when the pattern looks like an attack."},
-       {h: "Detection rules", t: "BRUTE_FORCE: repeated failed logins from one IP within a time window (currently 2 within 60 seconds, set low so it is easy to trigger while testing). LOGIN_SUCCESS: every accepted login is reported. COMPROMISED_ACCOUNT: an accepted login from an IP that was just failing, which is the most serious case."},
-       {h: "How it's built", t: "main.py streams the journal and passes each line through parser.py, detector.py and reporter.py. Alerts are saved with timestamps in alerts.json, and a small Flask app (app.py) serves a dashboard plus an /api/alerts JSON endpoint."}
+       {h: "What it does", t: "Starts a shell in its own PID and mount namespaces, with a custom BusyBox root filesystem as /. No Docker or existing container runtime."},
+       {h: "How it works", t: "clone() creates the child in new namespaces. The child makes mounts private, bind-mounts the new root, calls pivot_root, detaches the old root and runs /bin/sh."},
+       {h: "Beyond the C program", t: "A shell script in the repo experiments with a cgroup v2 limit on the number of processes and a veth pair for networking."},
+       {h: "Status", t: "A learning prototype. User namespaces, seccomp and CPU or memory limits are not implemented yet."}
      ],
-     images: [{src: "images/mini-siem-dashboard.png", caption: "The web dashboard showing detected alerts"},
-              {src: "images/mini-siem-alerts.png", caption: "Sample alerts.json output"}],
      code: [
-       {file: "detector.py (shortened)", lang: "py",
-        snippet: `THRESHOLD = 2
-WINDOW = 60
+       {file: "isolation_container.c (clone, from main)", lang: "cpp",
+        snippet: `    // Allocating a 4 Mb stack
+    const int stack_size = 1024 * 1024 * 4;
+    void *stack = malloc(stack_size);
+    if (!stack)
+    {
+        perror("malloc");
+        return EXIT_FAILURE;
+    }
+    // Stacks grow downwards, so point to the top
+    void *stack_top = stack + stack_size;
 
-def detect_event(event):
-    alerts = []
-    ip = event["ip"]
-    now = time.time()
+    // Call clone passing argv[1] as the argument pointer
+    pid_t cpid = clone(child_func, stack_top, CLONE_NEWPID | SIGCHLD | CLONE_NEWNS, argv[1]);
 
-    # FAILED LOGIN
-    if event["event"] == "failed":
-        failed_attempts[ip].append(now)
+    if (cpid == -1)
+    {
+        perror("clone");
+        free(stack);
+        return EXIT_FAILURE;
+    }`,
+        why: ["CLONE_NEWPID makes the child PID 1 in a new process tree, and CLONE_NEWNS gives it its own mount table. SIGCHLD lets the parent wait for it."]},
+       {file: "isolation_container.c (child, shortened)", lang: "cpp",
+        snippet: `int child_func(void *arg)
+{
+    char *new_root = (char *)arg;
+    char put_old[] = "old_root";
+    char put_old_path[512];
 
-        # keep only recent attempts
-        failed_attempts[ip] = [
-            t for t in failed_attempts[ip]
-            if now - t <= WINDOW
-        ]
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == -1) {
+        perror("mount MS_PRIVATE");
+        return EXIT_FAILURE;
+    }
+    if (mount(new_root, new_root, NULL, MS_BIND | MS_REC, NULL) == -1) {
+        perror("mount MS_BIND");
+        return EXIT_FAILURE;
+    }
+    snprintf(put_old_path, sizeof(put_old_path), "%s/%s", new_root, put_old);
+    mkdir(put_old_path, 0777);
 
-        if len(failed_attempts[ip]) >= THRESHOLD:
-            alerts.append({
-                "type": "BRUTE_FORCE",
-                "ip": ip,
-                "attempts": len(failed_attempts[ip]),
-                "message": f"Brute force detected from {ip}"
-            })
+    if (chdir(new_root) == -1) {
+        perror("chdir new_root");
+        return EXIT_FAILURE;
+    }
 
-    # SUCCESS LOGIN
-    elif event["event"] == "accepted":
-        ...
-        # correlation: success after brute force
-        if len(failed_attempts[ip]) >= THRESHOLD:
-            alerts.append({
-                "type": "COMPROMISED_ACCOUNT",
-                ...
-            })
+    if (pivot_root(".", put_old) == -1) {
+        perror("pivot_root");
+        return EXIT_FAILURE;
+    }
 
-        # reset after success
-        failed_attempts[ip] = []
+    if (chdir("/") == -1) {
+        perror("chdir /");
+        return EXIT_FAILURE;
+    }
 
-    return alerts`,
-        why: ["Each IP has its own list of failure times, and anything older than WINDOW (60 seconds) is dropped. That makes it a sliding window: two failures within a minute raise an alert, two failures spread over a day do not.",
-              "A successful login is checked against that same list. An accepted login right after a burst of failures raises COMPROMISED_ACCOUNT, which says more than either event alone.",
-              "The list is reset after a successful login, so the same old failures cannot trigger a second compromise alert."]},
-       {file: "main.py (shortened)", lang: "py",
-        snippet: `def stream_ssh_logs():
-    process = subprocess.Popen(
-        ["journalctl", "-f", "-n", "0"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1
-    )
-    for line in process.stdout:
-        yield line
+    if (umount2(put_old, MNT_DETACH) == -1) {
+        perror("umount2 old_root");
+        return EXIT_FAILURE;
+    }
 
-def main():
-    for line in stream_ssh_logs():
-        event = parse_line(line)
-        if event:
-            alerts = detect_event(event)
-            if alerts:
-                report_alerts(alerts)`,
-        why: ["journalctl -f -n 0 follows the system journal live and skips old history, so the tool reacts only to new events.",
-              "stream_ssh_logs is a generator (it uses yield), so each line is handled the moment it arrives without loading a whole log into memory.",
-              "The work is split into three small stages, parse_line, detect_event and report_alerts, each in its own file, so any one of them can be changed or tested on its own."]}
+    rmdir(put_old);
+
+    /* ... exec /bin/sh ... */
+}`,
+        why: ["Mounts are made private first, so changes inside the container do not propagate back to the host.", "pivot_root needs the new root to be a mount point, which is why it is bind-mounted onto itself.", "After the switch, the old root is detached and removed, so the host filesystem is no longer reachable by path."]}
      ]},
     {title: "Multi-Client Chat Server", url: "https://github.com/i7griffin/Multi-Client-Chat-Server-", status: "active",
      text: "Multi-client chat server and client for Linux in C++, built two ways: one thread per client, and a single-threaded epoll server. Uses a small length-prefixed message format.",
